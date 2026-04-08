@@ -2,7 +2,7 @@
  * SmartFan LED 硬件 PWM 控制示例
  * ================================================================
  * 功能：
- *   1. 使用硬件 PWM 调光（30%、70%、100%）
+ *   1. 使用硬件 PWM 调光（10%、80%、100%）
  *   2. 短按按键切换亮度档位
  *   3. 长按按键开关灯
  *
@@ -138,8 +138,8 @@ void initial() {
         return;
     }
 
-    /* 6) 设置默认亮度为 30% */
-    pwm_apply_duty(30U);
+    /* 6) 设置默认亮度为 10% */
+    pwm_apply_duty(10U);
     printf("硬件 PWM 初始化成功: pin=D3, ch=%u, freq=%uHz\n", FAN_PWM_CH, FAN_PWM_FREQ_HZ);
 }
 
@@ -170,43 +170,43 @@ static void pwm_apply_duty(uint32_t duty_percent)
  * 按键处理主函数（硬件 PWM）
  *
  * 按键处理逻辑：
- *   - 短按（< 1000ms）：切换亮度（30% → 70% → 100% → 30%）
+ *   - 短按（< 1000ms）：切换亮度（10% → 80% → 100% → 10%）
  *   - 长按（>= 1000ms）：开关 LED（全亮 ↔ 全灭）
  *   - 循环节拍 1ms，用于按键消抖与长按计时
  *
  * 状态变量说明：
  *   - duty_idx: 当前亮度档位索引
  *   - led_enabled: 灯使能状态（1=输出档位亮度，0=强制0%）
- *   - key_prev/key_now: 上一拍与当前拍按键电平（1=松开，0=按下）
+ *   - key_prev/key_now: 上一拍与当前拍按键电平（1=按下，0=松开）
  *   - long_handled: 本次按下过程是否已经触发过长按事件
  *   - press_ms: 本次连续按下累计时长（毫秒）
  * ================================================================ */
 void pwm_control(){
-    const uint8_t duty_table[3] = {30, 70, 100};
+    const uint8_t duty_table[3] = {10, 80, 100};
     uint8_t duty_idx = 0;
     uint8_t led_enabled = 1;
-    uint8_t key_prev = 1;
+    uint8_t key_prev = 0;
     uint8_t long_handled = 0;
     uint32_t key_val = 0;
     uint32_t press_ms = 0;
 
-    printf("默认亮度30%%，短按切换亮度，长按开关灯\n");
+    printf("默认亮度10%%，短按切换亮度，长按开关灯\n");
 
     while (1) {
         uint8_t key_now;
 
-        /* 读取当前按键电平，按键按下为低电平 */
+        /* 读取当前按键电平，按键按下为高电平 */
         key_gpio->gpio_read(&key_val, KEY_IO2_MASK);
         key_now = (key_val & KEY_IO2_MASK) ? 1 : 0;
 
-        /* 下降沿：开始一次新的按下过程，重置计时与长按标志 */
-        if ((key_prev == 1) && (key_now == 0)) {
+        /* 上升沿：开始一次新的按下过程，重置计时与长按标志 */
+        if ((key_prev == 0) && (key_now == 1)) {
             press_ms = 0;
             long_handled = 0;
         }
 
         /* 按住期间：每 1ms 累计一次按下时长 */
-        if (key_now == 0) {
+        if (key_now == 1) {
             press_ms++;
 
             /* 长按只触发一次：防止一直按住时重复开关 */
@@ -218,8 +218,8 @@ void pwm_control(){
             }
         }
 
-        /* 上升沿：释放按键时决定是否作为短按处理 */
-        if ((key_prev == 0) && (key_now == 1)) {
+        /* 下降沿：释放按键时决定是否作为短按处理 */
+        if ((key_prev == 1) && (key_now == 0)) {
             /* 未触发长按 + 按下时间超过防抖阈值 => 有效短按 */
             if ((!long_handled) && (press_ms >= DEBOUNCE_MS)) {
                 duty_idx = (duty_idx + 1) % 3;
