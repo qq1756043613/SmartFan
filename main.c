@@ -1,9 +1,9 @@
 /* ================================================================
- * SmartFan LED 硬件 PWM 控制示例
+ * SmartFan 风扇硬件 PWM 控制示例
  * ================================================================
  * 功能：
- *   1. 使用硬件 PWM 调光（10%、80%、100%）
- *   2. 短按按键1切换亮度档位，长按按键1开关灯
+ *   1. 使用硬件 PWM 调速（30%、80%、100%）
+ *   2. 短按按键1切换风扇档位，长按按键1开关风扇
  *   3. 短按按键2切换手动/自动模式
  *   4. 自动模式下读取 DS18B20 温度（IO1）并按阈值控制亮度
  *
@@ -181,8 +181,8 @@ void initial() {
     /* 7) 默认释放 DS18B20 总线（输入态） */
     key_gpio->gpio_control(GPIO_CMD_SET_BIT_DIR_INPUT, (void *)TEMP_IO1_MASK);
 
-    /* 8) 设置默认亮度为 10% */
-    pwm_apply_duty(10U);
+    /* 8) 设置默认风扇档位为 30% */
+    pwm_apply_duty(30U);
     printf("硬件 PWM/DS18B20 初始化成功: pwm_pin=D3, temp_pin=IO1, ch=%u, freq=%uHz\n", FAN_PWM_CH, FAN_PWM_FREQ_HZ);
 }
 
@@ -361,8 +361,8 @@ static uint32_t duty_from_temp_tenths(int32_t temp_tenths)
  * 按键处理主函数（硬件 PWM）
  *
  * 按键处理逻辑：
- *   - 按键1短按：手动模式下切换亮度（10% → 80% → 100% → 10%）
- *   - 按键1长按：开关 LED（全亮 ↔ 全灭）
+ *   - 按键1短按：手动模式下切换风扇档位（30% → 80% → 100% → 30%）
+ *   - 按键1长按：开关风扇
  *   - 按键2短按：切换手动/自动模式
  *   - 自动模式：周期读取 DS18B20 温度并按阈值控制亮度
  *   - 循环节拍 1ms，用于按键消抖与长按计时
@@ -370,12 +370,12 @@ static uint32_t duty_from_temp_tenths(int32_t temp_tenths)
  * 状态变量说明：
  *   - duty_idx: 手动模式下的亮度档位索引
  *   - auto_mode: 模式标志（0=手动，1=自动）
- *   - led_enabled: 灯使能状态（1=输出档位亮度，0=强制0%）
+ *   - led_enabled: 风扇使能状态（1=输出当前档位，0=强制0%）
  *   - key1_prev/key1_now: 按键1上一拍与当前拍按键电平（1=按下，0=松开）
  *   - key2_prev/key2_now: 按键2上一拍与当前拍按键电平（1=按下，0=松开）
  * ================================================================ */
 void pwm_control(){
-    const uint8_t duty_table[3] = {10, 80, 100};
+    const uint8_t duty_table[3] = {30, 80, 100};
     uint8_t duty_idx = 0;
     uint8_t auto_mode = 0;
     uint8_t led_enabled = 1;
@@ -387,7 +387,7 @@ void pwm_control(){
     uint32_t key2_press_ms = 0;
     uint32_t auto_sample_ms = AUTO_SAMPLE_MS;
 
-    printf("默认手动模式: 按键1短按切亮度, 长按开关灯; 按键2短按切换自动模式(DS18B20)\n");
+    printf("默认手动模式: 按键1短按切风扇档位, 长按开关风扇; 按键2短按切换自动模式(DS18B20)\n");
 
     while (1) {
         uint8_t key1_now;
@@ -419,7 +419,7 @@ void pwm_control(){
                     if (led_enabled) {
                         pwm_apply_duty(duty_table[duty_idx]);
                     }
-                    printf("切换到手动模式, 亮度=%u%%\n", duty_table[duty_idx]);
+                    printf("切换到手动模式, 风扇档位=%u%%\n", duty_table[duty_idx]);
                 }
             }
             key2_press_ms = 0;
@@ -431,7 +431,7 @@ void pwm_control(){
             key1_long_handled = 0;
         }
 
-        /* 按键1: 按住期间计时 + 长按开关灯 */
+        /* 按键1: 按住期间计时 + 长按开关风扇 */
         if (key1_now == 1) {
             key1_press_ms++;
 
@@ -450,11 +450,11 @@ void pwm_control(){
                     pwm_apply_duty(0U);
                 }
 
-                printf(led_enabled ? "长按: 开灯\n" : "长按: 关灯\n");
+                printf(led_enabled ? "长按: 开风扇\n" : "长按: 关风扇\n");
             }
         }
 
-        /* 按键1: 下降沿释放，手动模式下短按切亮度 */
+        /* 按键1: 下降沿释放，手动模式下短按切换风扇档位 */
         if ((key1_prev == 1) && (key1_now == 0)) {
             if ((!key1_long_handled) && (key1_press_ms >= DEBOUNCE_MS) && (!auto_mode)) {
                 duty_idx = (duty_idx + 1) % 3;
@@ -463,14 +463,14 @@ void pwm_control(){
                 if (led_enabled) {
                     pwm_apply_duty(duty_table[duty_idx]);
                 }
-                printf("亮度切换到 %u%%\n", duty_table[duty_idx]);
+                printf("风扇档位切换到 %u%%\n", duty_table[duty_idx]);
             }
 
             key1_press_ms = 0;
             key1_long_handled = 0;
         }
 
-        /* 自动模式：周期读取 DS18B20 并更新亮度 */
+        /* 自动模式：周期读取 DS18B20 并更新风扇档位 */
         if (auto_mode) {
             auto_sample_ms++;
             if (auto_sample_ms >= AUTO_SAMPLE_MS) {
