@@ -5,7 +5,7 @@
  *   1. 使用硬件 PWM 调速（30%、80%、100%）
  *   2. 短按按键1切换风扇档位，长按按键1开关风扇
  *   3. 短按按键2切换手动/自动模式
- *   4. 自动模式下读取 DS18B20 温度（IO1）并按阈值控制亮度
+ *   4. 自动模式下读取 DS18B20 温度（IO1）并按阈值控制转速
  *
  * 说明：
  *   - PWM 输出使用 Arduino PWM 引脚（默认 D3 -> PWM0）
@@ -34,8 +34,8 @@ DEV_PWM_TIMER_PTR fan_pwm;
  * 使用 DFSS_GPIO_4B2 的 bit2 作为按键1输入，bit0 作为按键2输入
  * bit1 作为 DS18B20 单总线数据引脚
  */
-#define KEY_IO2_MASK          (1U << 2)
 #define KEY2_IO0_MASK         (1U << 0)
+#define KEY_IO2_MASK          (1U << 2)
 #define TEMP_IO1_MASK         (1U << 1)
 
 /* 按键时间常量定义 (单位：ms)
@@ -57,7 +57,7 @@ DEV_PWM_TIMER_PTR fan_pwm;
 /* 硬件 PWM 配置
  * FAN_PWM_DEV_ID      : PWM 控制器实例号
  * FAN_PWM_CH          : PWM 通道号
- * FAN_PWM_FREQ_HZ     : PWM 频率，1kHz 通常可避免可见闪烁
+ * FAN_PWM_FREQ_HZ     : PWM 频率，1kHz
  * FAN_PWM_ARDUINO_PIN : 输出引脚复用到 Arduino D3（PWM0）
  */
 #define FAN_PWM_DEV_ID        (DW_PWM_TIMER_0_ID)
@@ -98,19 +98,6 @@ static uint32_t duty_from_temp_tenths(int32_t temp_tenths);
 int main(void)
 {
     printf("SmartFan PWM Control Example\n");
-    
-    /* 启动前的用户交互确认 */
-    do {
-        printf("输入1开始工作\n");
-        int choice = 0;
-        scanf("%d", &choice);  // 阻塞等待用户输入，避免上电后立即进入控制循环
-        if (choice == 1) {
-            break;              // 用户输入 1，开始执行程序
-        }
-        else {
-            printf("无效的输入，请重新选择。\n");
-        }
-    } while (1);
 
     initial();
     pwm_control();
@@ -181,8 +168,8 @@ void initial() {
     /* 7) 默认释放 DS18B20 总线（输入态） */
     key_gpio->gpio_control(GPIO_CMD_SET_BIT_DIR_INPUT, (void *)TEMP_IO1_MASK);
 
-    /* 8) 设置默认风扇档位为 30% */
-    pwm_apply_duty(30U);
+    /* 8) 上电默认关闭风扇，避免烧录后立即转动 */
+    pwm_apply_duty(0U);
     printf("硬件 PWM/DS18B20 初始化成功: pwm_pin=D3, temp_pin=IO1, ch=%u, freq=%uHz\n", FAN_PWM_CH, FAN_PWM_FREQ_HZ);
 }
 
@@ -378,7 +365,7 @@ void pwm_control(){
     const uint8_t duty_table[3] = {30, 80, 100};
     uint8_t duty_idx = 0;
     uint8_t auto_mode = 0;
-    uint8_t led_enabled = 1;
+    uint8_t led_enabled = 0;
     uint8_t key1_prev = 0;
     uint8_t key1_long_handled = 0;
     uint8_t key2_prev = 0;
@@ -386,8 +373,20 @@ void pwm_control(){
     uint32_t key1_press_ms = 0;
     uint32_t key2_press_ms = 0;
     uint32_t auto_sample_ms = AUTO_SAMPLE_MS;
+    int choice = 0;
 
     printf("默认手动模式: 按键1短按切风扇档位, 长按开关风扇; 按键2短按切换自动模式(DS18B20)\n");
+    printf("风扇当前为关闭状态，请输入1启动风扇\n");
+
+    while (1) {
+        if (scanf("%d", &choice) == 1 && choice == 1) {
+            led_enabled = 1;
+            pwm_apply_duty(duty_table[duty_idx]);
+            printf("已收到输入1，风扇开始运行，当前档位=%u%%\n", duty_table[duty_idx]);
+            break;
+        }
+        printf("请输入1启动风扇\n");
+    }
 
     while (1) {
         uint8_t key1_now;
