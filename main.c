@@ -19,8 +19,11 @@
  * ================================================================ */
 #include "embARC.h"
 #include "embARC_debug.h"
+#include "rn4020.h"
+#include "ez_sio.h"
 #include <stdio.h>
 #include <stdint.h>
+#include <string.h>
 
 
 /* 设备指针
@@ -71,6 +74,54 @@ DEV_PWM_TIMER_PTR fan_pwm;
 #define DS18B20_CMD_CONVERT_T     (0x44)
 #define DS18B20_CMD_READ_SCRATCH  (0xBE)
 
+/* RN4020 蓝牙配置（与官方 ble_rn4020 示例保持一致） */
+#if defined(BOARD_IOTDK)
+#define BLE_UART_ID                 (DFSS_UART_3_ID)
+#define RN4020_WAKE_SW_GPIO_ID      (DFSS_GPIO_4B0_ID)
+#define RN4020_WAKE_SW_PIN          (2U)
+#define RN4020_WAKE_HW_GPIO_ID      (DFSS_GPIO_4B0_ID)
+#define RN4020_WAKE_HW_PIN          (1U)
+#define RN4020_CMD_GPIO_ID          (DFSS_GPIO_4B0_ID)
+#define RN4020_CMD_PIN              (3U)
+#else
+#define BLE_UART_ID                 (0U)
+#define RN4020_WAKE_SW_GPIO_ID      (0U)
+#define RN4020_WAKE_SW_PIN          (1U)
+#define RN4020_WAKE_HW_GPIO_ID      (0U)
+#define RN4020_WAKE_HW_PIN          (2U)
+#define RN4020_CMD_GPIO_ID          (0U)
+#define RN4020_CMD_PIN              (3U)
+#endif
+
+#define BLE_LINE_BUF_SIZE           (RN4020_RX_BUFFER_SIZE)
+#define BLE_CMD_NONE                (0U)
+
+/* 自定义服务和特征 UUID（可在小程序端按同样 UUID 读写） */
+static const uint8_t g_ble_service_uuid[16] = {
+    0x6F, 0x5A, 0x21, 0x50, 0x3C, 0xF0, 0x11, 0xEE,
+    0xBE, 0x56, 0x02, 0x42, 0xAC, 0x12, 0x00, 0x01
+};
+static const uint8_t g_ble_cmd_char_uuid[16] = {
+    0x6F, 0x5A, 0x21, 0x50, 0x3C, 0xF0, 0x11, 0xEE,
+    0xBE, 0x56, 0x02, 0x42, 0xAC, 0x12, 0x00, 0x02
+};
+
+RN4020_DEFINE(g_rn4020,
+              BLE_UART_ID,
+              RN4020_WAKE_SW_GPIO_ID, RN4020_WAKE_SW_PIN,
+              RN4020_WAKE_HW_GPIO_ID, RN4020_WAKE_HW_PIN,
+              RN4020_CMD_GPIO_ID, RN4020_CMD_PIN);
+
+typedef struct {
+    EZ_SIO *sio;
+    uint8_t ready;
+    uint8_t rn4020_mode;
+    char line_buf[BLE_LINE_BUF_SIZE];
+    uint16_t line_len;
+} BLE_CTRL_CTX;
+
+static BLE_CTRL_CTX g_ble_ctx = {0};
+
 
 void initial();
 void pwm_control();
@@ -86,6 +137,11 @@ static void onewire_write_byte(uint8_t byte);
 static uint8_t onewire_read_byte(void);
 static int32_t ds18b20_read_temp_tenths(int32_t *temp_tenths);
 static uint32_t duty_from_temp_tenths(int32_t temp_tenths);
+static int32_t ble_init(void);
+static uint8_t ble_poll_command(void);
+static int32_t ble_setup_ctrl_gpio(uint8_t gpio_id, uint8_t pin);
+static int32_t ble_parse_rn4020_data(const char *line, uint8_t *cmd_out);
+static int32_t ble_hex_to_u8(char hi, char lo, uint8_t *value);
 
 /* ================================================================
  * 主程序入口
@@ -171,6 +227,248 @@ void initial() {
     /* 8) 上电默认关闭风扇，避免烧录后立即转动 */
     pwm_apply_duty(0U);
     printf("硬件 PWM/DS18B20 初始化成功: pwm_pin=D3, temp_pin=IO1, ch=%u, freq=%uHz\n", FAN_PWM_CH, FAN_PWM_FREQ_HZ);
+
+    /* 9) 初始化蓝牙（RN4020 over UART3） */
+    if (ble_init() == E_OK) {
+        printf("蓝牙初始化成功: 设备名 SmartFan，等待小程序连接并发送 1/2/3\n");
+    } else {
+        printf("WARN: 蓝牙初始化失败，仍可使用按键控制风扇\n");
+    }
+}
+
+/* 预先配置 RN4020 控制脚。
+ * rn4020_setup 中 gpio_open 仅在 E_OPNED 分支设置方向，这里先 open 一次避免方向未配置。
+ */
+static int32_t ble_setup_ctrl_gpio(uint8_t gpio_id, uint8_t pin)
+{
+    DEV_GPIO_PTR gpio_dev;
+    uint32_t mask;
+    int32_t ret;
+
+    gpio_dev = gpio_get_dev(gpio_id);
+    if (gpio_dev == NULL) {
+        return E_OBJ;
+    }
+
+    mask = (uint32_t)(1U << pin);
+    ret = gpio_dev->gpio_open(mask);
+    if (ret != E_OK && ret != E_OPNED) {
+        return ret;
+    }
+
+    gpio_dev->gpio_control(GPIO_CMD_SET_BIT_DIR_OUTPUT, (void *)mask);
+    gpio_dev->gpio_control(GPIO_CMD_DIS_BIT_INT, (void *)mask);
+    return E_OK;
+}
+
+/* 初始化 RN4020：建立自定义写特征，手机写入文本 1/2/3 即可控制风扇。 */
+static int32_t ble_init(void)
+{
+    int32_t ret;
+
+    memset(&g_ble_ctx, 0, sizeof(g_ble_ctx));
+
+    (void)ble_setup_ctrl_gpio(RN4020_WAKE_SW_GPIO_ID, RN4020_WAKE_SW_PIN);
+    (void)ble_setup_ctrl_gpio(RN4020_WAKE_HW_GPIO_ID, RN4020_WAKE_HW_PIN);
+    (void)ble_setup_ctrl_gpio(RN4020_CMD_GPIO_ID, RN4020_CMD_PIN);
+
+    ret = rn4020_setup(g_rn4020);
+    if (ret != E_OK) {
+        printf("WARN: rn4020_setup 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    g_ble_ctx.sio = g_rn4020->sio_uart;
+    if (g_ble_ctx.sio == NULL) {
+        printf("WARN: RN4020 UART 句柄为空\n");
+        return E_SYS;
+    }
+
+    ret = rn4020_set_dev_name(g_rn4020, "SmartFan");
+    if (ret != E_OK) {
+        printf("WARN: rn4020_set_dev_name 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    ret = rn4020_set_services(g_rn4020, RN4020_SERVICE_USER_DEFINED);
+    if (ret != E_OK) {
+        printf("WARN: rn4020_set_services 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    /* 采用官方示例一致的 server-only 配置，避免部分固件对 A 命令返回 ERR */
+    ret = rn4020_set_features(g_rn4020, RN4020_FEATURE_SERVER_ONLY);
+    if (ret != E_OK) {
+        printf("WARN: rn4020_set_features 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    ret = rn4020_clear_private(g_rn4020);
+    if (ret != E_OK) {
+        printf("WARN: rn4020_clear_private 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    ret = rn4020_add_prv_service(g_rn4020, g_ble_service_uuid);
+    if (ret != E_OK) {
+        printf("WARN: rn4020_add_prv_service 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    ret = rn4020_add_prv_char(g_rn4020, g_ble_cmd_char_uuid,
+                              RN4020_PRIVATE_CHAR_PROP_WRITE |
+                              RN4020_PRIVATE_CHAR_PROP_WRITE_NO_RESP |
+                              RN4020_PRIVATE_CHAR_PROP_READ,
+                              20U,
+                              RN4020_PRIVATE_CHAR_SEC_NONE);
+    if (ret != E_OK) {
+        printf("WARN: rn4020_add_prv_char 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    ret = rn4020_reset(g_rn4020);
+    if (ret != E_OK) {
+        printf("WARN: rn4020_reset 失败: %d\n", ret);
+        return E_SYS;
+    }
+
+    g_ble_ctx.ready = 1U;
+    g_ble_ctx.rn4020_mode = 1U;
+
+    ret = rn4020_advertise(g_rn4020);
+    if (ret != E_OK) {
+        /* 某些 RN4020 固件在当前状态下会对 A 返回 ERR，但 BLE 仍可能可用 */
+        printf("WARN: rn4020_advertise 失败: %d，继续运行并等待后续重试\n", ret);
+    }
+
+    return E_OK;
+}
+
+static int32_t ble_hex_to_u8(char hi, char lo, uint8_t *value)
+{
+    uint8_t n1;
+    uint8_t n2;
+
+    if (value == NULL) {
+        return E_PAR;
+    }
+
+    if (hi >= '0' && hi <= '9') {
+        n1 = (uint8_t)(hi - '0');
+    } else if (hi >= 'A' && hi <= 'F') {
+        n1 = (uint8_t)(hi - 'A' + 10);
+    } else if (hi >= 'a' && hi <= 'f') {
+        n1 = (uint8_t)(hi - 'a' + 10);
+    } else {
+        return E_PAR;
+    }
+
+    if (lo >= '0' && lo <= '9') {
+        n2 = (uint8_t)(lo - '0');
+    } else if (lo >= 'A' && lo <= 'F') {
+        n2 = (uint8_t)(lo - 'A' + 10);
+    } else if (lo >= 'a' && lo <= 'f') {
+        n2 = (uint8_t)(lo - 'a' + 10);
+    } else {
+        return E_PAR;
+    }
+
+    *value = (uint8_t)((n1 << 4) | n2);
+    return E_OK;
+}
+
+/* 解析 RN4020 上报行：WV,HHHH,DATAHEX */
+static int32_t ble_parse_rn4020_data(const char *line, uint8_t *cmd_out)
+{
+    uint8_t cmd;
+    const char *data_ptr;
+
+    if (line == NULL || cmd_out == NULL) {
+        return E_PAR;
+    }
+
+    if (strncmp(line, "WV,", 3) != 0) {
+        return E_NOEXS;
+    }
+
+    data_ptr = line + 8;
+    if (strlen(data_ptr) < 2U) {
+        return E_NOEXS;
+    }
+
+    if (ble_hex_to_u8(data_ptr[0], data_ptr[1], &cmd) != E_OK) {
+        return E_PAR;
+    }
+
+    if (cmd == (uint8_t)'1' || cmd == (uint8_t)'2' || cmd == (uint8_t)'3') {
+        *cmd_out = cmd;
+        return E_OK;
+    }
+
+    return E_NOEXS;
+}
+
+/* 非阻塞读取蓝牙命令，返回 '1'/'2'/'3' 或 BLE_CMD_NONE。 */
+static uint8_t ble_poll_command(void)
+{
+    uint8_t cmd = BLE_CMD_NONE;
+    char ch = 0;
+    uint8_t read_cnt;
+
+    if (!g_ble_ctx.ready || g_ble_ctx.sio == NULL) {
+        return BLE_CMD_NONE;
+    }
+
+    do {
+        read_cnt = ez_sio_read(g_ble_ctx.sio, &ch, 1);
+        if (read_cnt == 0U) {
+            break;
+        }
+
+        if (ch == '\r') {
+            continue;
+        }
+
+        if (ch == '\n') {
+            g_ble_ctx.line_buf[g_ble_ctx.line_len] = '\0';
+
+            if (g_ble_ctx.rn4020_mode) {
+                if (ble_parse_rn4020_data(g_ble_ctx.line_buf, &cmd) == E_OK) {
+                    g_ble_ctx.line_len = 0U;
+                    return cmd;
+                }
+
+                if (strcmp(g_ble_ctx.line_buf, "Connection End") == 0) {
+                    (void)rn4020_advertise(g_rn4020);
+                }
+            }
+
+            /* 兼容透传文本行（例如直接收到 "1"、"2"、"3"） */
+            if (g_ble_ctx.line_len >= 1U) {
+                if (g_ble_ctx.line_buf[0] == '1' || g_ble_ctx.line_buf[0] == '2' || g_ble_ctx.line_buf[0] == '3') {
+                    cmd = (uint8_t)g_ble_ctx.line_buf[0];
+                    g_ble_ctx.line_len = 0U;
+                    return cmd;
+                }
+            }
+
+            g_ble_ctx.line_len = 0U;
+            continue;
+        }
+
+        if (g_ble_ctx.line_len < (BLE_LINE_BUF_SIZE - 1U)) {
+            g_ble_ctx.line_buf[g_ble_ctx.line_len++] = ch;
+        } else {
+            g_ble_ctx.line_len = 0U;
+        }
+
+        /* 容忍透传模式下仅发送单字节且无换行；仅在行首数字时触发，避免误判 WV,xxxx,31 */
+        if ((ch == '1' || ch == '2' || ch == '3') && (g_ble_ctx.line_len == 1U)) {
+            return (uint8_t)ch;
+        }
+    } while (read_cnt != 0U);
+
+    return BLE_CMD_NONE;
 }
 
 /*
@@ -373,24 +671,50 @@ void pwm_control(){
     uint32_t key1_press_ms = 0;
     uint32_t key2_press_ms = 0;
     uint32_t auto_sample_ms = AUTO_SAMPLE_MS;
-    int choice = 0;
+    uint8_t ble_cmd;
 
     printf("默认手动模式: 按键1短按切风扇档位, 长按开关风扇; 按键2短按切换自动模式(DS18B20)\n");
-    printf("风扇当前为关闭状态，请输入1启动风扇\n");
-
-    while (1) {
-        if (scanf("%d", &choice) == 1 && choice == 1) {
-            led_enabled = 1;
-            pwm_apply_duty(duty_table[duty_idx]);
-            printf("已收到输入1，风扇开始运行，当前档位=%u%%\n", duty_table[duty_idx]);
-            break;
-        }
-        printf("请输入1启动风扇\n");
-    }
+    printf("蓝牙命令: 发送文本1=开关风扇, 文本2=切换挡位, 文本3=切换手动/自动\n");
 
     while (1) {
         uint8_t key1_now;
         uint8_t key2_now;
+
+        ble_cmd = ble_poll_command();
+        if (ble_cmd == (uint8_t)'1') {
+            led_enabled = !led_enabled;
+
+            if (led_enabled) {
+                if (auto_mode) {
+                    auto_sample_ms = AUTO_SAMPLE_MS;
+                } else {
+                    pwm_apply_duty(duty_table[duty_idx]);
+                }
+            } else {
+                pwm_apply_duty(0U);
+            }
+
+            printf("蓝牙命令1: %s\n", led_enabled ? "开风扇" : "关风扇");
+        } else if (ble_cmd == (uint8_t)'2') {
+            duty_idx = (uint8_t)((duty_idx + 1U) % 3U);
+
+            if (led_enabled && (!auto_mode)) {
+                pwm_apply_duty(duty_table[duty_idx]);
+            }
+
+            printf("蓝牙命令2: 挡位切换到 %u%%\n", duty_table[duty_idx]);
+        } else if (ble_cmd == (uint8_t)'3') {
+            auto_mode = (uint8_t)!auto_mode;
+            if (auto_mode) {
+                auto_sample_ms = AUTO_SAMPLE_MS;
+                printf("蓝牙命令3: 切换到自动模式\n");
+            } else {
+                if (led_enabled) {
+                    pwm_apply_duty(duty_table[duty_idx]);
+                }
+                printf("蓝牙命令3: 切换到手动模式, 风扇档位=%u%%\n", duty_table[duty_idx]);
+            }
+        }
 
         /* 读取当前按键电平，按键按下为高电平 */
         key_gpio->gpio_read(&key_val, KEY_IO2_MASK | KEY2_IO0_MASK);

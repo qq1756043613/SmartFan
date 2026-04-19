@@ -17,6 +17,8 @@ BOARD ?= iotdk
 BD_VER ?= 10
 CUR_CORE ?= arcem9d
 
+EXT_DEV_LIST += ble/rn4020
+
 ##
 # select debugging jtag
 ##
